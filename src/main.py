@@ -5,6 +5,7 @@ load_dotenv()
 from os import environ
 import re
 from datetime import datetime
+from urllib.parse import quote
 import disnake
 from disnake.ext import commands
 import aiohttp
@@ -18,6 +19,78 @@ bot = commands.Bot(
     case_insensitive=True,
 )
 bot.load_extension("jishaku")
+
+
+class ActivateView(disnake.ui.View):
+    def __init__(self, host: str, api_key: str):
+        super().__init__(timeout=None)
+        self.host = host
+        self.api_key = api_key
+
+    async def get_or_create_user(self, discord_username: str) -> str:
+        headers = {"X-API-Key": self.api_key}
+        async with aiohttp.ClientSession(headers=headers) as session:
+            async with session.get(
+                f"{self.host}/admin/users/by-external/{quote(discord_username, safe='')}"
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    return data["id"]
+                elif resp.status != 404:
+                    text = await resp.text()
+                    raise RuntimeError(
+                        f"Unexpected status {resp.status} looking up user: {text}"
+                    )
+
+            body = {
+                "features": {
+                    "pdf_download": {},
+                    "max_download_minutes": {"value": 5},
+                },
+                "external_identifier": discord_username,
+            }
+            async with session.post(
+                f"{self.host}/admin/users", json=body
+            ) as resp:
+                resp.raise_for_status()
+                data = await resp.json()
+                return data["id"]
+
+    @disnake.ui.button(
+        label="Activate WattpadDownloader",
+        style=disnake.ButtonStyle.green,
+        custom_id="wpd_activate",
+    )
+    async def activate_button(
+        self, button: disnake.ui.Button, interaction: disnake.MessageInteraction
+    ):
+        await interaction.response.defer(ephemeral=True)
+
+        try:
+            uuid = await self.get_or_create_user(interaction.author.name)
+            link = f"{self.host}/activate/{uuid}"
+
+            embed = disnake.Embed(
+                title="Your Activation Link",
+                description=f"Click the link below to activate your WattpadDownloader access.\n\n{link}",
+                color=disnake.Color.green(),
+            )
+            try:
+                await interaction.author.send(embed=embed)
+                await interaction.followup.send(
+                    "Check your DMs for your activation link!", ephemeral=True
+                )
+            except disnake.Forbidden:
+                await interaction.followup.send(
+                    "I couldn't send you a DM. Please enable DMs from server members and try again.",
+                    ephemeral=True,
+                )
+        except Exception as e:
+            print(f"AuthCog: Error generating activation link: {e}")
+            await interaction.followup.send(
+                "Something went wrong. Please try again later.",
+                ephemeral=True,
+            )
 
 
 class MessageToStoryCog(commands.Cog):
@@ -174,8 +247,90 @@ class Commands(commands.Cog):
         )
 
 
+class AuthCog(commands.Cog):
+    def __init__(self, bot: commands.Bot):
+        self.bot = bot
+        self.host = environ.get("WPD_HOST", "https://wpd.my").rstrip("/")
+        self.api_key = environ["ADMIN_API_KEY"]
+        self.server_id = int(environ["SERVER_ID"])
+        self.channel_id = int(environ["CHANNEL_ID"])
+        self.view = None
+        self._view_registered = False
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        if not self._view_registered:
+            self.view = ActivateView(self.host, self.api_key)
+            self.bot.add_view(self.view)
+            self._view_registered = True
+
+        guild = self.bot.get_guild(self.server_id)
+        if guild is None:
+            print(f"AuthCog: Guild {self.server_id} not found")
+            return
+
+        channel = guild.get_channel(self.channel_id)
+        if channel is None:
+            print(f"AuthCog: Channel {self.channel_id} not found")
+            return
+
+        existing = None
+        async for message in channel.history(limit=50):
+            if message.author == self.bot.user and message.components:
+                for action_row in message.components:
+                    for component in action_row.children:
+                        if getattr(component, "custom_id", None) == "wpd_activate":
+                            existing = message
+                            break
+                    if existing:
+                        break
+            if existing:
+                break
+
+        if existing is None:
+            embed = disnake.Embed(
+                title="Activate WattpadDownloader",
+                description="Click the button below to receive your activation link.",
+                color=disnake.Color.green(),
+            )
+            await channel.send(embed=embed, view=self.view)
+            print("AuthCog: Posted activation message")
+        else:
+            print("AuthCog: Activation message already exists")
+
+    @commands.Cog.listener()
+    async def on_member_join(self, member: disnake.Member):
+        if member.guild.id != self.server_id:
+            return
+        if member.bot:
+            return
+
+        try:
+            uuid = await self.view.get_or_create_user(member.name)
+            link = f"{self.host}/activate/{uuid}"
+
+            embed = disnake.Embed(
+                title="Welcome!",
+                description=f"Click the link below to activate your WattpadDownloader access.\n\n{link}",
+                color=disnake.Color.green(),
+            )
+            await member.send(embed=embed)
+        except disnake.Forbidden:
+            print(f"AuthCog: Could not DM {member.name} (DMs disabled)")
+        except Exception as e:
+            print(f"AuthCog: Error processing member join for {member.name}: {e}")
+
+
 bot.add_cog(MessageToStoryCog(bot))
 bot.add_cog(Commands(bot))
+
+_server_id = environ.get("SERVER_ID")
+_channel_id = environ.get("CHANNEL_ID")
+_admin_api_key = environ.get("ADMIN_API_KEY")
+if _server_id and _channel_id and _admin_api_key:
+    bot.add_cog(AuthCog(bot))
+else:
+    print("AuthCog: SERVER_ID, CHANNEL_ID, or ADMIN_API_KEY not set. Auth features disabled.")
 
 
 @bot.event
