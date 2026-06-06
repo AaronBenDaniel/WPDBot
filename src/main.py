@@ -26,8 +26,7 @@ class MessageToStoryCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.headers = {"user-agent": "WPDBot"}
-        self.host = "https://wpd.my"  # Note: If you're selfhosting a wpd instance, place its URL here
-        self.host = self.host.rstrip("/")  # Remove trailing slash
+        self.host = environ.get("WPD_HOST", "https://wpd.my").rstrip("/")
 
         self.story_pattern = r"wattpad\.com/story/(\d+)"
         self.part_pattern = r"wattpad\.com/(\d+)"
